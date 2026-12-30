@@ -1,9 +1,11 @@
 """Toil signals from GitHub Actions, fetched via the `gh` CLI.
 
 Three signals:
-  - ci_rerun:         a workflow run with run_attempt > 1 (someone babysat CI)
+  - ci_rerun:         a person re-ran CI for a commit (one event per commit,
+                      however many workflows the re-run covered)
   - manual_dispatch:  a workflow_dispatch run (someone pushed a button)
-  - broken_main:      the default branch went red and someone had to fix forward
+  - broken_main:      a push turned the default branch red and someone had to
+                      fix forward
 
 broken_main is deliberately not "count every failed run". Consecutive failures
 of one workflow on the default branch are collapsed into a single episode
@@ -27,6 +29,23 @@ from .git_signals import OUT_OF_HOURS_MULTIPLIER, WEIGHTS, is_out_of_hours
 # nobody is hands-on for the whole of an overnight breakage.
 BROKEN_MAIN_MIN_MINUTES = 10
 BROKEN_MAIN_MAX_MINUTES = 120
+
+# The API returns at most this many runs for one filtered listing, however far
+# it is paginated. A window that comes back this full is split and fetched
+# again in halves, down to MIN_WINDOW.
+API_RESULT_CAP = 1000
+MIN_WINDOW = timedelta(hours=1)
+
+_RUN_FIELDS = (
+    ".workflow_runs[] | {id, name, event, run_attempt, conclusion,"
+    " created_at, head_branch, head_sha,"
+    " actor: (.triggering_actor // .actor"
+    " | if . then {login, type} else null end)}"
+)
+
+
+class _GhError(Exception):
+    """A `gh` call failed; the message is the reason to report."""
 
 
 def _parse_dt(value):
@@ -94,6 +113,11 @@ def detect_broken_main(runs, default_branch, offsets=None):
             continue
         # cancelled / skipped / still running aren't verdicts on the branch
         if run.get("conclusion") not in ("success", "failure"):
+            continue
+        # Scheduled runs, and runs started by another workflow, also report
+        # the default branch as theirs. A nightly e2e job failing isn't a
+        # commit breaking the branch. Payloads without an event count as pushes.
+        if run.get("event", "push") != "push":
             continue
         by_workflow[run.get("name")].append(run)
 
@@ -166,67 +190,128 @@ def _is_bot_actor(run):
     return login.lower().endswith("[bot]")
 
 
-def scan(repo_path, days_back=30, commits=None):
-    """Return (events, skip_reason). skip_reason is None on success.
-
-    Pass the repo's commits to score out-of-hours work in the timezone of the
-    person who triggered each run rather than the scanning machine's.
-    """
-    repo_path = Path(repo_path).resolve()
-    offsets = offsets_by_sha(commits)
-    since = (datetime.now(timezone.utc) - timedelta(days=days_back)).strftime("%Y-%m-%d")
+def _fetch_runs(repo_path, start, end):
+    """Every run created between two instants, as far as one listing goes."""
+    created = "{}..{}".format(
+        start.strftime("%Y-%m-%dT%H:%M:%SZ"), end.strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
     try:
         result = subprocess.run(
             [
-                "gh", "api", f"repos/{{owner}}/{{repo}}/actions/runs?created=>={since}",
-                "--paginate",
-                "--jq", ".workflow_runs[] | {id, name, event, run_attempt, conclusion,"
-                        " created_at, head_branch, head_sha,"
-                        " actor: (.triggering_actor // .actor"
-                        " | if . then {login, type} else null end)}",
+                "gh", "api", f"repos/{{owner}}/{{repo}}/actions/runs?created={created}",
+                "--paginate", "--jq", _RUN_FIELDS,
             ],
             cwd=repo_path, capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=120,
         )
     except FileNotFoundError:
-        return [], "gh CLI not installed"
+        raise _GhError("gh CLI not installed") from None
     except subprocess.TimeoutExpired:
-        return [], "gh API call timed out"
+        raise _GhError("gh API call timed out") from None
     if result.returncode != 0:
-        reason = (result.stderr or "gh api failed").strip().splitlines()[0]
-        return [], reason
+        raise _GhError((result.stderr or "gh api failed").strip().splitlines()[0])
+    return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+
+
+def _fetch_window(repo_path, start, end):
+    """Runs in a window, splitting it while the API's result cap is in the way.
+
+    Returns (runs, truncated). truncated means a window of MIN_WINDOW still came
+    back full, so some of its runs are missing.
+    """
+    runs = _fetch_runs(repo_path, start, end)
+    if len(runs) < API_RESULT_CAP:
+        return runs, False
+    if end - start <= MIN_WINDOW:
+        return runs, True
+    middle = start + (end - start) / 2
+    middle = middle.replace(microsecond=0)
+    older, older_cut = _fetch_window(repo_path, start, middle)
+    # The range is inclusive at both ends, to the second
+    newer, newer_cut = _fetch_window(repo_path, middle + timedelta(seconds=1), end)
+    return older + newer, older_cut or newer_cut
+
+
+def _rerun_events(runs, offsets):
+    """One ci_rerun event per commit a person re-ran CI for.
+
+    "Re-run all jobs" on a pull request re-runs every workflow at once, and each
+    comes back as its own run with run_attempt 2. That is one person waiting on
+    one commit, so the runs are grouped by the commit they were built from.
+    Re-runs a bot started cost nobody any time and are left out.
+    """
+    groups = defaultdict(list)
+    for run in runs:
+        if run.get("run_attempt", 1) > 1 and not _is_bot_actor(run):
+            groups[run.get("head_sha") or "run:{}".format(run["id"])].append(run)
 
     events = []
-    runs = []
-    for line in result.stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        run = json.loads(line)
-        runs.append(run)
+    for group in groups.values():
+        group.sort(key=lambda r: (r["created_at"], r["id"]))
+        first = group[0]
+        attempts = max(r["run_attempt"] for r in group)
         # Local time, like every other signal: a 3am re-run is someone's night,
         # and the UTC calendar date can land on the wrong day either way.
-        started = _local_time(run, offsets)
-        date = started.date().isoformat()
+        started = _local_time(first, offsets)
         ooh = is_out_of_hours(started)
         amplifier = OUT_OF_HOURS_MULTIPLIER if ooh else 1
-        if run.get("run_attempt", 1) > 1:
-            extra_attempts = run["run_attempt"] - 1
-            events.append({
-                "signal": "ci_rerun",
-                "ref": str(run["id"]),
-                "date": date,
-                "author": None,
-                "description": f"{run['name']} re-run (attempt {run['run_attempt']})",
-                "out_of_hours": ooh,
-                "minutes": WEIGHTS["ci_rerun"] * extra_attempts * amplifier,
-                "detail": {"attempts": run["run_attempt"], "conclusion": run.get("conclusion")},
-            })
+        if len(group) == 1:
+            description = f"{first['name']} re-run (attempt {attempts})"
+        else:
+            description = "{} workflows re-run on {} (attempt {})".format(
+                len(group), str(first.get("head_sha") or "")[:7], attempts
+            )
+        events.append({
+            "signal": "ci_rerun",
+            # the earliest run, so a rescan finds the same event
+            "ref": str(first["id"]),
+            "date": started.date().isoformat(),
+            "author": None,
+            "description": description,
+            "out_of_hours": ooh,
+            "minutes": WEIGHTS["ci_rerun"] * (attempts - 1) * amplifier,
+            "detail": {
+                "attempts": attempts,
+                "conclusion": first.get("conclusion"),
+                "workflows": sorted({str(r.get("name")) for r in group}),
+            },
+        })
+    return events
+
+
+def scan(repo_path, days_back=30, commits=None, notes=None):
+    """Return (events, skip_reason). skip_reason is None on success.
+
+    Pass the repo's commits to score out-of-hours work in the timezone of the
+    person who triggered each run rather than the scanning machine's. Pass a
+    list as notes to be told when the result is incomplete.
+    """
+    repo_path = Path(repo_path).resolve()
+    offsets = offsets_by_sha(commits)
+    end = datetime.now(timezone.utc).replace(microsecond=0)
+    start = (end - timedelta(days=days_back)).replace(hour=0, minute=0, second=0)
+    try:
+        fetched, truncated = _fetch_window(repo_path, start, end)
+    except _GhError as e:
+        return [], str(e)
+    if truncated and notes is not None:
+        notes.append(
+            "more than {} workflow runs in one hour; some runs are missing".format(API_RESULT_CAP)
+        )
+
+    # Windows are fetched separately, so guard against a run listed twice
+    runs = list({run["id"]: run for run in fetched}.values())
+
+    events = _rerun_events(runs, offsets)
+    for run in runs:
+        started = _local_time(run, offsets)
+        ooh = is_out_of_hours(started)
+        amplifier = OUT_OF_HOURS_MULTIPLIER if ooh else 1
         if run.get("event") == "workflow_dispatch" and not _is_bot_actor(run):
             events.append({
                 "signal": "manual_dispatch",
                 "ref": str(run["id"]),
-                "date": date,
+                "date": started.date().isoformat(),
                 "author": None,
                 "description": f"{run['name']} triggered manually",
                 "out_of_hours": ooh,
