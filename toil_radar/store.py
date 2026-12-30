@@ -32,6 +32,11 @@ CREATE TABLE IF NOT EXISTS toil_events (
     created_at TEXT DEFAULT (datetime('now')),
     UNIQUE (repo, signal, ref)
 );
+CREATE TABLE IF NOT EXISTS scans (
+    repo TEXT PRIMARY KEY,
+    earliest_date TEXT NOT NULL,
+    scanned_at TEXT DEFAULT (datetime('now'))
+);
 """
 
 
@@ -39,6 +44,20 @@ def connect(db_path=DEFAULT_DB):
     conn = sqlite3.connect(db_path)
     conn.executescript(SCHEMA)
     return conn
+
+
+def record_scan(conn, repo, days):
+    """Record how far back a repo has been scanned, preserving earlier coverage."""
+    earliest = (date.today() - timedelta(days=days)).isoformat()
+    conn.execute(
+        "INSERT INTO scans (repo, earliest_date, scanned_at)"
+        " VALUES (?, ?, datetime('now'))"
+        " ON CONFLICT(repo) DO UPDATE SET"
+        " earliest_date = MIN(earliest_date, excluded.earliest_date),"
+        " scanned_at = excluded.scanned_at",
+        (repo, earliest),
+    )
+    conn.commit()
 
 
 def save_commits(conn, repo, commits):
@@ -116,6 +135,27 @@ def minutes_in_prior_window(conn, days, repo=None):
         sql += " AND repo = ?"
         params.append(repo)
     return conn.execute(sql, params).fetchone()[0]
+
+
+def has_prior_window_coverage(conn, days, repo=None):
+    """Whether scanned history covers the full prior comparison window.
+
+    A scan with `--days N` can still drop a timezone-boundary event onto day
+    N+1, making a nearly-empty prior window look like an enormous percentage
+    jump. Returns True when no scan metadata is recorded for the scope so
+    pre-existing databases and direct-insert tests keep working.
+    """
+    start, _ = _window(days)
+    prior_start = (date.fromisoformat(start) - timedelta(days=days)).isoformat()
+    if repo:
+        row = conn.execute(
+            "SELECT earliest_date FROM scans WHERE repo = ?", (repo,)
+        ).fetchone()
+        return True if row is None else row[0] <= prior_start
+    rows = conn.execute("SELECT earliest_date FROM scans").fetchall()
+    if not rows:
+        return True
+    return all(r[0] <= prior_start for r in rows)
 
 
 def file_hotspots(conn, days, repo=None, min_commits=4, top=5):

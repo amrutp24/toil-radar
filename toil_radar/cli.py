@@ -62,6 +62,7 @@ def scan_repo(repo_path, days=30, db_path=store.DEFAULT_DB, github=True, show_hi
     conn = store.connect(db_path)
     store.save_commits(conn, repo_key, commits)
     new = store.save_events(conn, repo_key, events)
+    store.record_scan(conn, repo_key, days)
     conn.close()
 
     print(f"Commits scanned: {len(commits)}")
@@ -88,6 +89,8 @@ def ingest_pages(days=30, db_path=store.DEFAULT_DB, path=None):
 
     conn = store.connect(db_path)
     new = store.save_events(conn, "pagerduty", events)
+    for service in {e.get("repo") or "pagerduty" for e in events}:
+        store.record_scan(conn, service, days)
     conn.close()
 
     print(f"Incidents in window: {len(events)} found, {new} new")

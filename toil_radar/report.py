@@ -50,7 +50,7 @@ def summarize(conn, days=30, repo=None):
 
     prior_minutes = store.minutes_in_prior_window(conn, days, repo)
     trend_pct = None
-    if prior_minutes > 0:
+    if prior_minutes > 0 and store.has_prior_window_coverage(conn, days, repo):
         trend_pct = (total_minutes - prior_minutes) / prior_minutes * 100
 
     # One engineer's working capacity over the window (40h week averaged over 7 days).
