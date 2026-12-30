@@ -148,6 +148,24 @@ def _broken_main_event(name, branch, episode, recovery, offsets=None):
     }
 
 
+def _is_bot_actor(run):
+    """Whether the run was triggered by a bot rather than a human.
+
+    Missing actor metadata is treated as non-bot so older payloads and tests
+    without actor fields keep behaving as before.
+    """
+    actor = run.get("triggering_actor") or run.get("actor")
+    if not actor:
+        return False
+    if isinstance(actor, dict):
+        if str(actor.get("type") or "").lower() == "bot":
+            return True
+        login = str(actor.get("login") or "")
+    else:
+        login = str(actor)
+    return login.lower().endswith("[bot]")
+
+
 def scan(repo_path, days_back=30, commits=None):
     """Return (events, skip_reason). skip_reason is None on success.
 
@@ -163,7 +181,9 @@ def scan(repo_path, days_back=30, commits=None):
                 "gh", "api", f"repos/{{owner}}/{{repo}}/actions/runs?created=>={since}",
                 "--paginate",
                 "--jq", ".workflow_runs[] | {id, name, event, run_attempt, conclusion,"
-                        " created_at, head_branch, head_sha}",
+                        " created_at, head_branch, head_sha,"
+                        " actor: (.triggering_actor // .actor"
+                        " | if . then {login, type} else null end)}",
             ],
             cwd=repo_path, capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=120,
@@ -202,7 +222,7 @@ def scan(repo_path, days_back=30, commits=None):
                 "minutes": WEIGHTS["ci_rerun"] * extra_attempts * amplifier,
                 "detail": {"attempts": run["run_attempt"], "conclusion": run.get("conclusion")},
             })
-        if run.get("event") == "workflow_dispatch":
+        if run.get("event") == "workflow_dispatch" and not _is_bot_actor(run):
             events.append({
                 "signal": "manual_dispatch",
                 "ref": str(run["id"]),

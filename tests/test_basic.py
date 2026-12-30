@@ -226,10 +226,10 @@ def _gh_result(lines):
 
 
 def gh_run(run_id, name="CI", conclusion="success", branch="main",
-           local_time=None, event="push", attempt=1):
+           local_time=None, event="push", attempt=1, actor=None):
     """A workflow run as the API reports it, from a naive *local* timestamp."""
     local_time = local_time or weekday_working_hours(days_ago=2)
-    return {
+    run = {
         "id": run_id,
         "name": name,
         "event": event,
@@ -239,6 +239,9 @@ def gh_run(run_id, name="CI", conclusion="success", branch="main",
         "head_branch": branch,
         "head_sha": "sha%d" % run_id,
     }
+    if actor is not None:
+        run["actor"] = actor
+    return run
 
 
 def test_github_rerun_and_dispatch_events():
@@ -259,6 +262,36 @@ def test_github_rerun_and_dispatch_events():
     assert rerun["out_of_hours"] is False
     assert rerun["minutes"] == git_signals.WEIGHTS["ci_rerun"] * 2  # 2 extra attempts
     assert rerun["date"] == t.date().isoformat()
+
+
+def test_bot_workflow_dispatch_is_ignored():
+    t = weekday_working_hours(days_ago=2)
+    runs = [json.dumps(r) for r in [
+        # Bot type + [bot] login (e.g. GitHub App automation dispatching a workflow)
+        gh_run(1, name="publish-inventory", event="workflow_dispatch", local_time=t,
+               actor={"login": "astral-automations-bot[bot]", "type": "Bot"}),
+        # Bot type without [bot] suffix
+        gh_run(2, name="nightly", event="workflow_dispatch", local_time=t,
+               actor={"login": "automation", "type": "Bot"}),
+        # [bot] suffix even if type is missing/non-Bot
+        gh_run(3, name="sync", event="workflow_dispatch", local_time=t,
+               actor={"login": "github-actions[bot]", "type": "User"}),
+        # Bot-dispatched run that was re-run still counts as ci_rerun, not manual_dispatch
+        gh_run(4, name="flaky-bot-job", event="workflow_dispatch", attempt=2, local_time=t,
+               actor={"login": "dependabot[bot]", "type": "Bot"}),
+        # Human dispatch and legacy payload without actor still count
+        gh_run(5, name="deploy", event="workflow_dispatch", local_time=t,
+               actor={"login": "alice", "type": "User"}),
+        gh_run(6, name="backfill", event="workflow_dispatch", local_time=t),
+    ]]
+    with patch("toil_radar.github_signals.subprocess.run",
+               side_effect=[_gh_result(runs), _gh_result(["main"])]):
+        events, reason = github_signals.scan(".", days_back=30)
+    assert reason is None
+    manual_refs = sorted(e["ref"] for e in events if e["signal"] == "manual_dispatch")
+    rerun_refs = [e["ref"] for e in events if e["signal"] == "ci_rerun"]
+    assert manual_refs == ["5", "6"]
+    assert rerun_refs == ["4"]
 
 
 def test_out_of_hours_amplifies_rerun_and_dispatch():
@@ -700,6 +733,73 @@ def test_trend_vs_prior_period(db):
     conn.close()
     assert summary["prior_minutes"] == 60
     assert summary["trend_pct"] == pytest.approx(50.0)
+
+
+def test_trend_suppressed_when_scan_does_not_cover_prior_window(db):
+    conn = store.connect(db)
+    now = datetime.now().date()
+    # A 90-day scan can still drop a timezone-boundary event on day 91.
+    store.record_scan(conn, "/r", 90)
+    store.save_events(conn, "/r", [
+        {"signal": "revert", "ref": "boundary", "date": (now - timedelta(days=91)).isoformat(), "minutes": 30},
+        {"signal": "revert", "ref": "mid", "date": (now - timedelta(days=40)).isoformat(), "minutes": 60},
+        {"signal": "revert", "ref": "recent", "date": now.isoformat(), "minutes": 120},
+    ])
+
+    # 90d summary needs 180d of history for a fair prior-period comparison -> suppressed.
+    s90 = report.summarize(conn, days=90, repo="/r")
+    assert s90["prior_minutes"] == 30
+    assert s90["trend_pct"] is None
+    assert "trend vs prior" not in report.render_text(s90)
+
+    # 30d summary only needs 60d of history, which the 90d scan fully covers.
+    s30 = report.summarize(conn, days=30, repo="/r")
+    assert s30["prior_minutes"] == 60
+    assert s30["trend_pct"] == pytest.approx(100.0)
+
+    # Once scanned 180d back, 90d trend is enabled; a later shorter rescan preserves it.
+    store.record_scan(conn, "/r", 180)
+    store.record_scan(conn, "/r", 30)
+    s90_after = report.summarize(conn, days=90, repo="/r")
+    assert s90_after["trend_pct"] == pytest.approx(500.0)
+    conn.close()
+
+
+def test_trend_all_repos_requires_every_scanned_repo_to_cover_prior_window(db):
+    conn = store.connect(db)
+    now = datetime.now().date()
+    store.record_scan(conn, "/a", 180)
+    store.record_scan(conn, "/b", 90)
+    store.save_events(conn, "/a", [
+        {"signal": "revert", "ref": "a-old", "date": (now - timedelta(days=100)).isoformat(), "minutes": 60},
+        {"signal": "revert", "ref": "a-new", "date": now.isoformat(), "minutes": 90},
+    ])
+    store.save_events(conn, "/b", [
+        {"signal": "revert", "ref": "b-new", "date": now.isoformat(), "minutes": 600},
+    ])
+
+    assert report.summarize(conn, days=90, repo="/a")["trend_pct"] == pytest.approx(50.0)
+    assert report.summarize(conn, days=90, repo="/b")["trend_pct"] is None
+    # Combining a 180d repo with a 90d repo would compare A+B against A alone.
+    assert report.summarize(conn, days=90)["trend_pct"] is None
+    conn.close()
+
+
+def test_cli_scan_records_coverage_and_suppresses_boundary_trend(repo, db):
+    make_commit(repo, "a.py", "init", when=weekday_working_hours(days_ago=10))
+    make_commit(repo, "a.py", 'Revert "init"', when=weekday_working_hours(days_ago=2))
+    assert scan_repo(repo, days=30, db_path=db, github=False) == 0
+
+    conn = store.connect(db)
+    repo_key = str(Path(repo).resolve())
+    boundary = (datetime.now().date() - timedelta(days=31)).isoformat()
+    store.save_events(conn, repo_key, [
+        {"signal": "revert", "ref": "stray", "date": boundary, "minutes": 30},
+    ])
+    summary = report.summarize(conn, days=30, repo=repo_key)
+    conn.close()
+    assert summary["prior_minutes"] == 30
+    assert summary["trend_pct"] is None
 
 
 # --- pagerduty signals -------------------------------------------------------

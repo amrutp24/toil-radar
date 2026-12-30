@@ -57,6 +57,7 @@ def run():
                 repo_key = str(Path(scan_path).resolve())
                 store.save_commits(conn, repo_key, commits)
                 new = store.save_events(conn, repo_key, events)
+                store.record_scan(conn, repo_key, days)
                 st.sidebar.success(f"{len(events)} events found, {new} new")
             except Exception as e:
                 st.sidebar.error(f"Scan failed: {e}")
