@@ -13,13 +13,17 @@ The SRE handbook says to keep toil under 50% of engineering time. Almost nobody 
 | `revert` | a revert or rollback commit |
 | `hotfix_merge` | a merge from a hotfix or emergency branch |
 | `quick_fix` | the same author patched the same file again within 2 hours, with a corrective message |
-| `ci_rerun` | a workflow run needed more than one attempt |
+| `ci_rerun` | someone re-ran CI for a commit |
 | `manual_dispatch` | someone triggered a workflow by hand |
-| `broken_main` | the default branch went red and someone fixed it forward |
+| `broken_main` | a push turned the default branch red and someone fixed it forward |
 
 The git signals work offline. The three GitHub Actions signals use the `gh` CLI if it's installed and authenticated, and are skipped if not.
 
-`broken_main` counts episodes, not failures. Consecutive failed runs of one workflow on the default branch collapse into a single event that ends at the next green run, so three failed pushes in ten minutes count as one person fixing one mistake. The episode is costed by how long the branch stayed red, with a floor of 10 minutes and a cap of 2 hours. An episode that is still red at scan time isn't counted until it recovers.
+`ci_rerun` counts once per commit. Re-running every workflow on a pull request is one event, however many workflows it has. Re-runs and manual triggers started by a bot aren't counted.
+
+GitHub lists at most 1,000 workflow runs for one query, so a busy repository is fetched in smaller date ranges until each one fits. If a single hour has more than 1,000 runs, the scan says its result is incomplete.
+
+`broken_main` only looks at runs a push started. Scheduled runs, and runs started by another workflow, also show up on the default branch, but a failing nightly job isn't a commit breaking it. It counts episodes, not failures. Consecutive failed runs of one workflow on the default branch collapse into a single event that ends at the next green run, so three failed pushes in ten minutes count as one person fixing one mistake. The episode is costed by how long the branch stayed red, with a floor of 10 minutes and a cap of 2 hours. An episode that is still red at scan time isn't counted until it recovers.
 
 Each episode also records the commit its first failing run was built from, so `summary` can name the commit that broke the branch instead of everything that landed nearby. Commits older than the scanned history don't contribute.
 

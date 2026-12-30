@@ -2,6 +2,21 @@
 
 All notable changes to Toil Radar will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Busy repositories were scanned over a shorter period than `--days` asked for.
+  GitHub lists at most 1,000 workflow runs per query, so the runs are now
+  fetched in smaller date ranges until each one fits. `scan` says so when a
+  single hour still has more runs than that
+- `ci_rerun` counted every workflow of a re-run separately. It's now one event
+  per commit, and re-runs a bot started aren't counted
+- `broken_main` counted scheduled runs and runs started by another workflow. It
+  now only looks at runs a push started
+
+Events stored by earlier versions stay as they were. Delete the database and
+scan again to recount them.
+
 ## [0.5.0] - 2026-09-04
 
 ### Added

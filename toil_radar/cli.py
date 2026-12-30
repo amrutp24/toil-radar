@@ -53,11 +53,14 @@ def scan_repo(repo_path, days=30, db_path=store.DEFAULT_DB, github=True, show_hi
         return 1
 
     if github:
-        gh_events, skip_reason = github_signals.scan(repo_key, days, commits=commits)
+        notes = []
+        gh_events, skip_reason = github_signals.scan(repo_key, days, commits=commits, notes=notes)
         if skip_reason:
             print(f"GitHub Actions signals skipped: {skip_reason}")
         else:
             events += gh_events
+        for note in notes:
+            print(f"GitHub Actions signals incomplete: {note}")
 
     conn = store.connect(db_path)
     store.save_commits(conn, repo_key, commits)

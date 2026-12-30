@@ -276,7 +276,7 @@ def test_bot_workflow_dispatch_is_ignored():
         # [bot] suffix even if type is missing/non-Bot
         gh_run(3, name="sync", event="workflow_dispatch", local_time=t,
                actor={"login": "github-actions[bot]", "type": "User"}),
-        # Bot-dispatched run that was re-run still counts as ci_rerun, not manual_dispatch
+        # A re-run a bot started is neither a manual dispatch nor a ci_rerun
         gh_run(4, name="flaky-bot-job", event="workflow_dispatch", attempt=2, local_time=t,
                actor={"login": "dependabot[bot]", "type": "Bot"}),
         # Human dispatch and legacy payload without actor still count
@@ -291,7 +291,7 @@ def test_bot_workflow_dispatch_is_ignored():
     manual_refs = sorted(e["ref"] for e in events if e["signal"] == "manual_dispatch")
     rerun_refs = [e["ref"] for e in events if e["signal"] == "ci_rerun"]
     assert manual_refs == ["5", "6"]
-    assert rerun_refs == ["4"]
+    assert rerun_refs == []
 
 
 def test_out_of_hours_amplifies_rerun_and_dispatch():
@@ -320,6 +320,113 @@ def test_run_date_uses_local_time_not_utc():
                side_effect=[_gh_result(runs), _gh_result(["main"])]):
         events, _ = github_signals.scan(".", days_back=30)
     assert events[0]["date"] == local.date().isoformat()
+
+
+def test_rerunning_every_workflow_on_a_commit_is_one_event():
+    # "Re-run all jobs" on a pull request: seven runs, one person, one commit
+    t = weekday_working_hours(days_ago=2)
+    runs = []
+    for i, name in enumerate(["Lint", "Go", "Docs", "CodeQL", "e2e", "Build", "Validate"]):
+        run = gh_run(10 + i, name=name, attempt=2, event="pull_request",
+                     local_time=t + timedelta(seconds=i))
+        run["head_sha"] = "abcdef1234"
+        runs.append(json.dumps(run))
+    with patch("toil_radar.github_signals.subprocess.run",
+               side_effect=[_gh_result(runs), _gh_result(["main"])]):
+        events, _ = github_signals.scan(".", days_back=30)
+    assert len(events) == 1
+    event = events[0]
+    assert event["ref"] == "10"  # the earliest run, so a rescan finds it again
+    assert event["minutes"] == git_signals.WEIGHTS["ci_rerun"]
+    assert event["description"] == "7 workflows re-run on abcdef1 (attempt 2)"
+    assert len(event["detail"]["workflows"]) == 7
+
+
+def test_reruns_of_different_commits_stay_separate():
+    t = weekday_working_hours(days_ago=2)
+    runs = [json.dumps(gh_run(i, attempt=2, local_time=t)) for i in (1, 2, 3)]
+    with patch("toil_radar.github_signals.subprocess.run",
+               side_effect=[_gh_result(runs), _gh_result(["main"])]):
+        events, _ = github_signals.scan(".", days_back=30)
+    assert sorted(e["ref"] for e in events) == ["1", "2", "3"]
+
+
+def test_rerun_cost_uses_the_highest_attempt_in_the_group():
+    t = weekday_working_hours(days_ago=2)
+    runs = []
+    for run_id, attempt in ((1, 2), (2, 4)):
+        run = gh_run(run_id, attempt=attempt, local_time=t)
+        run["head_sha"] = "samecommit"
+        runs.append(json.dumps(run))
+    with patch("toil_radar.github_signals.subprocess.run",
+               side_effect=[_gh_result(runs), _gh_result(["main"])]):
+        events, _ = github_signals.scan(".", days_back=30)
+    assert [e["minutes"] for e in events] == [git_signals.WEIGHTS["ci_rerun"] * 3]
+
+
+def test_reruns_started_by_a_bot_are_not_toil():
+    t = weekday_working_hours(days_ago=2)
+    runs = [json.dumps(r) for r in [
+        gh_run(1, attempt=2, local_time=t, actor={"login": "k8s-ci-robot", "type": "Bot"}),
+        gh_run(2, attempt=2, local_time=t, actor={"login": "renovate[bot]", "type": "User"}),
+        gh_run(3, attempt=2, local_time=t, actor={"login": "alice", "type": "User"}),
+    ]]
+    with patch("toil_radar.github_signals.subprocess.run",
+               side_effect=[_gh_result(runs), _gh_result(["main"])]):
+        events, _ = github_signals.scan(".", days_back=30)
+    assert [e["ref"] for e in events] == ["3"]
+
+
+# --- the API's 1,000-run cap ---------------------------------------------------
+
+def _full_page(first_id):
+    t = weekday_working_hours(days_ago=2)
+    return _gh_result([json.dumps(gh_run(first_id + i, local_time=t))
+                       for i in range(github_signals.API_RESULT_CAP)])
+
+
+def test_a_full_window_is_split_and_fetched_again():
+    t = weekday_working_hours(days_ago=2)
+    older = _gh_result([json.dumps(gh_run(5001, attempt=2, local_time=t))])
+    newer = _gh_result([json.dumps(gh_run(5002, attempt=2, local_time=t))])
+    notes = []
+    with patch("toil_radar.github_signals.subprocess.run",
+               side_effect=[_full_page(1), older, newer, _gh_result(["main"])]) as run:
+        events, reason = github_signals.scan(".", days_back=30, notes=notes)
+    assert reason is None and notes == []
+    # the capped listing is thrown away; the two halves are what counts
+    assert sorted(e["ref"] for e in events) == ["5001", "5002"]
+    windows = [call.args[0][2].split("created=")[1] for call in run.call_args_list[:3]]
+    whole, first_half, second_half = (w.split("..") for w in windows)
+    assert first_half[0] == whole[0] and second_half[1] == whole[1]
+    assert first_half[1] < second_half[0]  # no second is asked for twice
+
+
+def test_a_run_listed_in_two_windows_counts_once():
+    t = weekday_working_hours(days_ago=2)
+    same = _gh_result([json.dumps(gh_run(7, attempt=2, local_time=t))])
+    with patch("toil_radar.github_signals.subprocess.run",
+               side_effect=[_full_page(1), same, same, _gh_result(["main"])]):
+        events, _ = github_signals.scan(".", days_back=30)
+    assert [e["ref"] for e in events] == ["7"]
+
+
+def test_an_hour_that_is_still_full_is_reported():
+    notes = []
+    with patch("toil_radar.github_signals._fetch_runs",
+               side_effect=lambda *_: [gh_run(i) for i in range(github_signals.API_RESULT_CAP)]), \
+         patch("toil_radar.github_signals._default_branch", return_value="main"):
+        events, reason = github_signals.scan(".", days_back=1, notes=notes)
+    assert reason is None
+    assert len(notes) == 1 and "missing" in notes[0]
+
+
+def test_a_failed_half_skips_the_signals_with_its_reason():
+    failed = SimpleNamespace(returncode=1, stdout="", stderr="HTTP 502\nmore")
+    with patch("toil_radar.github_signals.subprocess.run",
+               side_effect=[_full_page(1), failed]):
+        events, reason = github_signals.scan(".", days_back=30)
+    assert events == [] and reason == "HTTP 502"
 
 
 def test_github_missing_gh_degrades_gracefully():
@@ -530,6 +637,29 @@ def test_broken_main_out_of_hours_is_amplified():
     event = github_signals.detect_broken_main(runs, "main")[0]
     assert event["out_of_hours"] is True
     assert event["minutes"] == 40 * git_signals.OUT_OF_HOURS_MULTIPLIER
+
+
+def test_scheduled_and_chained_failures_are_not_broken_main():
+    # A nightly e2e job, or one started by another workflow, reports the default
+    # branch as its own. Nobody's commit broke anything.
+    t = weekday_working_hours(days_ago=2)
+    runs = []
+    for i, event in enumerate(["schedule", "workflow_run", "workflow_dispatch"]):
+        runs.append(gh_run(i * 2 + 1, name=event, event=event, conclusion="failure", local_time=t))
+        runs.append(gh_run(i * 2 + 2, name=event, event=event, conclusion="success",
+                           local_time=t + timedelta(hours=3)))
+    assert github_signals.detect_broken_main(runs, "main") == []
+
+
+def test_a_scheduled_green_run_does_not_close_a_push_episode():
+    t = weekday_working_hours(days_ago=2)
+    runs = [
+        gh_run(1, conclusion="failure", local_time=t),
+        gh_run(2, conclusion="success", event="schedule", local_time=t + timedelta(minutes=5)),
+        gh_run(3, conclusion="success", local_time=t + timedelta(minutes=30)),
+    ]
+    events = github_signals.detect_broken_main(runs, "main")
+    assert [e["detail"]["recovered_by"] for e in events] == ["3"]
 
 
 def test_broken_main_skipped_when_default_branch_is_unknown():
