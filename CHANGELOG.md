@@ -2,7 +2,7 @@
 
 All notable changes to Toil Radar will be documented in this file.
 
-## [Unreleased]
+## [0.6.0] - 2026-12-30
 
 ### Fixed
 - Busy repositories were scanned over a shorter period than `--days` asked for.
@@ -16,6 +16,16 @@ All notable changes to Toil Radar will be documented in this file.
 
 Events stored by earlier versions stay as they were. Delete the database and
 scan again to recount them.
+
+## [0.5.1] - 2026-12-30
+
+### Fixed
+- `workflow_dispatch` runs a bot started are no longer counted as
+  `manual_dispatch`
+- The trend against the prior period is only shown when the earlier scans cover
+  that period, so a stray event at the boundary can't inflate it
+- Out-of-hours CI events are scored in the commit author's timezone, not the
+  scanning machine's
 
 ## [0.5.0] - 2026-09-04
 
